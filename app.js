@@ -408,6 +408,8 @@ async function loadOwnerDashboard() {
   await refreshDocuments('owner');
   await renderCalendar('owner');
   await refreshAudit();
+  await refreshVisits();
+  await refreshNotifyLog();
 }
 
 async function refreshTenancies() {
@@ -1938,11 +1940,117 @@ async function refreshAudit() {
 document.getElementById('auditRefresh').addEventListener('click', () => {
   auditShown = AUDIT_PAGE_SIZE;
   refreshAudit();
+  refreshVisits();
+  refreshNotifyLog();
 });
 document.getElementById('auditFilter').addEventListener('change', () => {
   auditShown = AUDIT_PAGE_SIZE;   // a new filter starts at the top again
   refreshAudit();
 });
+
+// ============================================================
+// EMAIL NOTIFICATIONS, AND WHO OPENED THE APP WHEN
+// ============================================================
+
+// The server needs the reader's language for the daily email, so it follows
+// the language switch; the checkbox is the one choice the reader makes here.
+async function syncNotifyPrefs() {
+  if (!currentUser) return;
+  const box = document.getElementById('notifyEnabled');
+  const { data, error } = await sb.from('rental_notification_prefs')
+    .select('email_enabled, lang').eq('user_id', currentUser.id).maybeSingle();
+  if (error) { reportFailure('notify.prefsLoad', error); return; }
+  box.checked = data ? data.email_enabled : true;
+  if (!data || data.lang !== getLang()) {
+    const { error: upErr } = await sb.from('rental_notification_prefs').upsert({
+      user_id: currentUser.id, email_enabled: box.checked, lang: getLang(), updated_at: new Date().toISOString()
+    });
+    if (upErr) reportFailure('notify.prefsSave', upErr);
+  }
+}
+
+document.getElementById('notifyEnabled').addEventListener('change', async (e) => {
+  const msg = document.getElementById('notifyMsg');
+  const { error } = await sb.from('rental_notification_prefs').upsert({
+    user_id: currentUser.id, email_enabled: e.target.checked, lang: getLang(), updated_at: new Date().toISOString()
+  });
+  if (error) { reportFailure('notify.prefsSave', error, msg); e.target.checked = !e.target.checked; return; }
+  setMsg(msg, t('notify.saved'), 'ok');
+});
+
+function recordVisit() {
+  // Best effort: a missed row costs nothing, so failures are not reported.
+  sb.rpc('rental_record_visit', { p_user_agent: navigator.userAgent }).then(() => {}, () => {});
+}
+
+// "iPhone · Safari" is all the owner needs out of a user-agent string.
+function deviceLabel(ua) {
+  if (!ua) return '—';
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android'
+    : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : '';
+  const br = /CriOS|Chrome\//.test(ua) && !/Edg\//.test(ua) ? 'Chrome' : /Edg\//.test(ua) ? 'Edge'
+    : /FxiOS|Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : '';
+  return [os, br].filter(Boolean).join(' · ') || '—';
+}
+
+async function refreshVisits() {
+  const el = document.getElementById('visitsList');
+  const { data: rows, error } = await sb.rpc('rental_tenant_activity', { p_property: currentProperty.id });
+  if (error) { reportFailure('visits.load', error); el.innerHTML = `<span class="muted">${t('list.loadFailed')}</span>`; return; }
+  if (!rows || rows.length === 0) { el.innerHTML = `<span class="muted">${t('visits.empty')}</span>`; return; }
+  el.innerHTML = rows.slice(0, 30).map(r => `
+      <div class="list-item">
+        <div class="main">
+          <div class="title">${r.kind === 'visit' ? t('visits.visit') : t('visits.signIn')} · ${fmtDateTime(r.at)}</div>
+          <div class="sub">${escapeHtml(r.tenant_name || '—')} · ${escapeHtml(deviceLabel(r.user_agent))}${
+            r.last_active && r.last_active !== r.at ? ' · ' + t('visits.lastActive', { when: fmtDateTime(r.last_active) }) : ''}</div>
+        </div>
+      </div>`).join('');
+}
+
+async function refreshNotifyLog() {
+  const pendingEl = document.getElementById('notifyPendingList');
+  const sentEl = document.getElementById('notifySentList');
+  const tenantIds = new Set(allTenancies.map(x => x.tenant_user_id).filter(Boolean));
+  const who = (uid) => tenantIds.has(uid) ? t('notifyLog.toTenant') : t('notifyLog.toOwner');
+
+  const [{ data: pending, error: pErr }, { data: sent, error: sErr }] = await Promise.all([
+    sb.from('rental_notifications').select('kind, payload, recipient_id, created_at, attempts, last_error')
+      .eq('property_id', currentProperty.id).is('sent_at', null).order('created_at', { ascending: false }),
+    sb.from('rental_notification_emails').select('recipient_id, sent_to, subject, body_text, is_test, sent_at')
+      .eq('property_id', currentProperty.id).order('sent_at', { ascending: false }).limit(50)
+  ]);
+  if (pErr || sErr) {
+    reportFailure('notifyLog.load', pErr || sErr);
+    pendingEl.innerHTML = sentEl.innerHTML = `<span class="muted">${t('list.loadFailed')}</span>`;
+    return;
+  }
+
+  pendingEl.innerHTML = !pending.length ? `<span class="muted">${t('notifyLog.noPending')}</span>` :
+    pending.map(n => `
+      <div class="list-item">
+        <div class="main">
+          <div class="title">${t('notifyLog.kind.' + n.kind)} · ${who(n.recipient_id)}</div>
+          <div class="sub">${fmtDateTime(n.created_at)}${n.payload && n.payload.title ? ' · ' + escapeHtml(n.payload.title) : ''}${
+            n.payload && n.payload.amount != null ? ' · ' + fmtMoney(n.payload.amount) : ''}</div>
+        </div>
+        ${n.attempts > 0 && n.last_error ? `<span class="pill overdue" title="${escapeHtml(n.last_error)}">${t('notifyLog.failed', { n: n.attempts })}</span>` : ''}
+      </div>`).join('');
+
+  sentEl.innerHTML = !sent.length ? `<span class="muted">${t('notifyLog.noSent')}</span>` :
+    sent.map(m => `
+      <div class="list-item audit-row">
+        <div class="main">
+          <div class="title">${escapeHtml(m.subject)}</div>
+          <div class="sub">${fmtDateTime(m.sent_at)} · ${who(m.recipient_id)} · ${escapeHtml(m.sent_to)}</div>
+          <details class="audit-details">
+            <summary>${t('audit.details')}</summary>
+            <pre>${escapeHtml(m.body_text)}</pre>
+          </details>
+        </div>
+        ${m.is_test ? `<span class="pill low">${t('notifyLog.test')}</span>` : ''}
+      </div>`).join('');
+}
 
 // ============================================================
 // TENANT DASHBOARD
@@ -2603,6 +2711,8 @@ async function boot() {
   currentUser = session.user;
   document.getElementById('userBox').hidden = false;
   document.getElementById('userEmail').textContent = currentUser.email;
+  syncNotifyPrefs();
+  recordVisit();
 
   // The summary is the source of truth for the role: it never exposes the
   // invite code, and it drops guests whose access window has closed.
