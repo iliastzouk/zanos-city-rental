@@ -5,13 +5,14 @@
 // without a JWT: a stray call just sends the pending digests a little early.
 // rental_notify_claim() makes overlapping runs safe.
 //
-// Secrets (Edge Functions -> Secrets):
-//   BREVO_API_KEY          Brevo API v3 key
-//   NOTIFY_SENDER_EMAIL    a sender address verified in Brevo
-//   NOTIFY_SENDER_NAME     optional, default "Zanos City"
-//   APP_URL                the rental app, e.g. https://…/zanos-city-rental/
-//   NOTIFY_TEST_RECIPIENT  optional: while set, every email goes here instead,
-//                          with the real recipient in the subject.
+// Secret (Edge Functions -> Secrets): BREVO_API_KEY, the Brevo API v3 key.
+// Everything else is in public.rental_notify_config (an env var of the same
+// name in capitals overrides it):
+//   sender_email    a sender address verified in Brevo
+//   sender_name     optional, default "Zanos City"
+//   app_url         the rental app
+//   test_recipient  optional: while set, every email goes here instead, with
+//                   the real recipient in the subject.
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 type Row = {
@@ -28,6 +29,15 @@ const env = (k: string) => Deno.env.get(k) ?? "";
 const sb = createClient(env("SUPABASE_URL"), env("SUPABASE_SERVICE_ROLE_KEY"), {
   auth: { persistSession: false },
 });
+
+let cfg: Record<string, string> = {};
+const conf = (k: string) => Deno.env.get(k.toUpperCase()) || cfg[k] || "";
+
+async function loadConfig() {
+  const { data, error } = await sb.from("rental_notify_config").select("key, value");
+  if (error) throw error;
+  cfg = Object.fromEntries((data ?? []).map((r) => [r.key, r.value]));
+}
 
 const CAT: Record<Lang, Record<string, string>> = {
   el: {
@@ -93,7 +103,7 @@ function subject(rows: Row[], lang: Lang): string {
 
 function body(rows: Row[], lang: Lang) {
   const el = lang === "el";
-  const url = env("APP_URL");
+  const url = conf("app_url");
   const items = rows.map((r) => line(r, lang));
   const intro = el ? "Γεια σας," : "Hi,";
   const lead = el ? "Προστέθηκαν τα εξής στην εφαρμογή Zanos City:" : "The following was added to the Zanos City rental app:";
@@ -115,7 +125,7 @@ async function send(to: string, subj: string, text: string, html: string) {
     method: "POST",
     headers: { "api-key": env("BREVO_API_KEY"), "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({
-      sender: { email: env("NOTIFY_SENDER_EMAIL"), name: env("NOTIFY_SENDER_NAME") || "Zanos City" },
+      sender: { email: conf("sender_email"), name: conf("sender_name") || "Zanos City" },
       to: [{ email: to }],
       subject: subj,
       textContent: text,
@@ -128,7 +138,11 @@ async function send(to: string, subj: string, text: string, html: string) {
 }
 
 Deno.serve(async () => {
-  if (!env("BREVO_API_KEY") || !env("NOTIFY_SENDER_EMAIL")) {
+  try { await loadConfig(); } catch (e) {
+    console.error("config", e);
+    return Response.json({ error: "config failed" }, { status: 500 });
+  }
+  if (!env("BREVO_API_KEY") || !conf("sender_email")) {
     return Response.json({ error: "not configured" }, { status: 500 });
   }
   const { data: rows, error } = await sb.rpc("rental_notify_claim");
@@ -139,7 +153,7 @@ Deno.serve(async () => {
     byRecipient.set(r.recipient_id, [...(byRecipient.get(r.recipient_id) ?? []), r]);
   }
 
-  const testTo = env("NOTIFY_TEST_RECIPIENT");
+  const testTo = conf("test_recipient");
   const report: Record<string, unknown>[] = [];
   for (const [uid, list] of byRecipient) {
     const ids = list.map((r) => r.id);
